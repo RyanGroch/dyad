@@ -147,11 +147,85 @@ async function removeFilesMatching(
   );
 }
 
+export interface AppPackageCleanupOptions {
+  /**
+   * Where to keep copies of the Windows debug files (PDBs) the cleanup
+   * deletes, each beside the binary it describes, so release CI can turn
+   * them into symbol files for crash reports. Unset outside release builds.
+   */
+  nativeDebugFilesDir?: string;
+}
+
+const WINDOWS_BINARY_EXTENSIONS = [".node", ".dll", ".exe"];
+
+// Copy each linker PDB under a Windows node-pty package, with the binary of
+// the same name next to it, into `destination`, keeping relative paths. Only
+// PDBs that sit beside a binary count: compiler PDBs in object directories
+// (vc140.pdb and the like) describe no shipped module. Prebuilds for other
+// targets are skipped, since they are not shipped.
+async function stashWindowsDebugFiles(
+  packagePath: string,
+  destination: string,
+  keepPrebuild: string | undefined,
+): Promise<void> {
+  let entries: import("node:fs").Dirent[];
+  try {
+    entries = await fs.readdir(packagePath, {
+      recursive: true,
+      withFileTypes: true,
+    });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return;
+    }
+    throw error;
+  }
+  const files = new Set(
+    entries
+      .filter((entry) => entry.isFile())
+      .map((entry) =>
+        path.relative(packagePath, path.join(entry.parentPath, entry.name)),
+      ),
+  );
+  const copies: Promise<void>[] = [];
+  for (const pdb of files) {
+    if (path.extname(pdb).toLowerCase() !== ".pdb") continue;
+    const [top, target] = pdb.split(path.sep);
+    if (top === "prebuilds" && target !== keepPrebuild) continue;
+    const stem = pdb.slice(0, -".pdb".length);
+    const binaries = WINDOWS_BINARY_EXTENSIONS.map((ext) => stem + ext).filter(
+      (candidate) => files.has(candidate),
+    );
+    if (binaries.length === 0) continue;
+    for (const relativePath of [pdb, ...binaries]) {
+      const to = path.join(destination, relativePath);
+      copies.push(
+        fs
+          .mkdir(path.dirname(to), { recursive: true })
+          .then(() => fs.copyFile(path.join(packagePath, relativePath), to)),
+      );
+    }
+  }
+  await Promise.all(copies);
+}
+
 async function pruneNodePty(
   nodePtyPath: string,
   platform: PackagerPlatform,
   arch: PackagerArch,
+  options: AppPackageCleanupOptions,
 ): Promise<void> {
+  const keepPrebuild = NODE_PTY_KEEP_PREBUILDS_BY_TARGET[`${platform}-${arch}`];
+  // Before anything is removed: the PDBs go below, and the rebuilt ones in
+  // build/Release are the only copies of the symbols for what ships.
+  if (platform === "win32" && options.nativeDebugFilesDir) {
+    await stashWindowsDebugFiles(
+      nodePtyPath,
+      path.join(options.nativeDebugFilesDir, "node-pty"),
+      keepPrebuild,
+    );
+  }
+
   await removeRelativePaths(nodePtyPath, NODE_PTY_ALWAYS_REMOVE_RELATIVE_PATHS);
 
   if (platform !== "win32") {
@@ -172,7 +246,6 @@ async function pruneNodePty(
       name.includes(".test."),
   );
 
-  const keepPrebuild = NODE_PTY_KEEP_PREBUILDS_BY_TARGET[`${platform}-${arch}`];
   const prebuildsPath = path.join(nodePtyPath, "prebuilds");
   let prebuilds: import("node:fs").Dirent[];
   try {
@@ -234,12 +307,14 @@ export async function removeUnusedAppPackageFiles(
   appPath: string,
   platform: PackagerPlatform,
   arch: PackagerArch,
+  options: AppPackageCleanupOptions = {},
 ): Promise<void> {
   await Promise.all([
     pruneNodePty(
       path.join(appPath, "node_modules", "node-pty"),
       platform,
       arch,
+      options,
     ),
     pruneBetterSqlite3(
       path.join(appPath, "node_modules", "better-sqlite3"),

@@ -137,6 +137,74 @@ describe("removeUnusedAppPackageFiles", () => {
     await expectMissing(path.join(nodePtyPath, "lib/index.js.map"));
   });
 
+  it("keeps node-pty's Windows PDBs aside, beside their binaries, before deleting them", async () => {
+    const buildPath = await fs.mkdtemp(
+      path.join(os.tmpdir(), "dyad-package-cleanup-pdbs-"),
+    );
+    const stash = await fs.mkdtemp(
+      path.join(os.tmpdir(), "dyad-package-cleanup-stash-"),
+    );
+    tempDirectories.push(buildPath, stash);
+    const nodePtyPath = path.join(buildPath, "node_modules/node-pty");
+    const kept = [
+      "build/Release/conpty.node",
+      "build/Release/conpty.pdb",
+      "build/Release/conpty_console_list.node",
+      "build/Release/conpty_console_list.pdb",
+      "prebuilds/win32-x64/conpty.node",
+      "prebuilds/win32-x64/conpty.pdb",
+    ];
+    const notKept = [
+      // A compiler PDB describes no shipped module.
+      "build/Release/obj/conpty/vc140.pdb",
+      // Prebuilds for other targets do not ship.
+      "prebuilds/win32-arm64/conpty.node",
+      "prebuilds/win32-arm64/conpty.pdb",
+    ];
+    await Promise.all(
+      [...kept, ...notKept].map((file) =>
+        writeFixtureFile(path.join(nodePtyPath, file), file),
+      ),
+    );
+
+    await removeUnusedAppPackageFiles(buildPath, "win32", "x64", {
+      nativeDebugFilesDir: stash,
+    });
+
+    for (const file of kept) {
+      await expect(
+        fs.readFile(path.join(stash, "node-pty", file), "utf8"),
+      ).resolves.toBe(file);
+    }
+    for (const file of notKept) {
+      await expectMissing(path.join(stash, "node-pty", file));
+    }
+    // The app itself still ships no PDBs.
+    await expectMissing(path.join(nodePtyPath, "build/Release/conpty.pdb"));
+    await expect(
+      fs.readFile(path.join(nodePtyPath, "build/Release/conpty.node"), "utf8"),
+    ).resolves.toBe("build/Release/conpty.node");
+  });
+
+  it("keeps no PDBs aside unless asked, or for other platforms", async () => {
+    const buildPath = await fs.mkdtemp(
+      path.join(os.tmpdir(), "dyad-package-cleanup-nostash-"),
+    );
+    const stash = await fs.mkdtemp(
+      path.join(os.tmpdir(), "dyad-package-cleanup-nostash-out-"),
+    );
+    tempDirectories.push(buildPath, stash);
+    const nodePtyPath = path.join(buildPath, "node_modules/node-pty");
+    await writeFixtureFile(path.join(nodePtyPath, "build/Release/pty.node"));
+    await writeFixtureFile(path.join(nodePtyPath, "build/Release/pty.pdb"));
+
+    await removeUnusedAppPackageFiles(buildPath, "linux", "x64", {
+      nativeDebugFilesDir: stash,
+    });
+
+    expect(await fs.readdir(stash)).toEqual([]);
+  });
+
   it("keeps better-sqlite3 runtime files and removes build intermediates", async () => {
     const buildPath = await fs.mkdtemp(
       path.join(os.tmpdir(), "dyad-package-cleanup-sqlite-"),

@@ -169,6 +169,19 @@ jobs:
           # (src/lib/posthog_sourcemaps.ts); upload-sourcemaps uploads them.
           POSTHOG_UPLOAD_SOURCEMAPS: "true"
           POSTHOG_SOURCEMAPS_DIR: ${{ runner.temp }}/posthog-sourcemaps
+          # Keep node-pty's Windows PDBs, which packaging deletes, for
+          # upload-native-symbols (src/lib/packaging_cleanup.ts). Ignored on
+          # other platforms.
+          DYAD_NATIVE_DEBUG_FILES_DIR: ${{ runner.temp }}/native-debug-files
+
+      - name: Upload native debug files artifact
+        if: matrix.os.name == 'windows'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: native-debug-files-windows
+          path: ${{ runner.temp }}/native-debug-files/
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Upload source maps artifact
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
@@ -250,9 +263,72 @@ jobs:
               --release-name dyad --release-version "$RELEASE_VERSION"
           done
 
+  # Turns node-pty's Windows PDBs into Breakpad symbol files and uploads them,
+  # keyed by debug id, to the store the crash tools read
+  # (DYAD_SYMBOL_URL in scripts/breakpad-symbol-url.mjs), so frames in
+  # node-pty's modules get function names. Runs in a job without the signing
+  # credentials. Until the store is configured, it builds the symbols and
+  # warns instead of uploading.
+  upload-native-symbols:
+    name: Upload native symbols
+    needs: [prepare-release, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Github checkout
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - name: Use Node.js
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: v24.13.1
+          package-manager-cache: false # Do NOT use GitHub Actions cache in release builds: https://adnanthekhan.com/2024/12/21/cacheract-the-monster-in-your-build-cache/
+      - name: Download native debug files
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: native-debug-files-windows
+          path: ${{ runner.temp }}/native-debug-files
+
+      - name: Install dump_syms
+        # --locked builds the release's own pinned dependency tree.
+        run: cargo install dump_syms --version 2.3.9 --locked
+
+      - name: Generate symbol files
+        run: node scripts/generate-native-symbols.mjs "$RUNNER_TEMP/native-debug-files" "$RUNNER_TEMP/native-symbols"
+
+      - name: Check symbol store configuration
+        id: store
+        env:
+          BUCKET: ${{ vars.NATIVE_SYMBOLS_BUCKET }}
+          WIF_PROVIDER: ${{ vars.NATIVE_SYMBOLS_WIF_PROVIDER }}
+          SERVICE_ACCOUNT: ${{ vars.NATIVE_SYMBOLS_SERVICE_ACCOUNT }}
+        run: |
+          if [ -z "$BUCKET" ] || [ -z "$WIF_PROVIDER" ] || [ -z "$SERVICE_ACCOUNT" ]; then
+            echo "::warning::Native symbols were not uploaded: set the NATIVE_SYMBOLS_BUCKET, NATIVE_SYMBOLS_WIF_PROVIDER, and NATIVE_SYMBOLS_SERVICE_ACCOUNT repository variables. Crash frames in node-pty will stay unresolved for this release."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Authenticate to Google Cloud
+        if: steps.store.outputs.configured == 'true'
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          workload_identity_provider: ${{ vars.NATIVE_SYMBOLS_WIF_PROVIDER }}
+          service_account: ${{ vars.NATIVE_SYMBOLS_SERVICE_ACCOUNT }}
+
+      - name: Upload symbol files
+        # Paths are keyed by debug id, so an existing file is already the
+        # right one; --no-clobber keeps reruns from rewriting it.
+        if: steps.store.outputs.configured == 'true'
+        env:
+          BUCKET: ${{ vars.NATIVE_SYMBOLS_BUCKET }}
+        run: gcloud storage cp --recursive --no-clobber "$RUNNER_TEMP"/native-symbols/* "gs://$BUCKET/"
+
   publish:
     name: Publish Release
-    needs: [prepare-release, build, upload-sourcemaps]
+    needs: [prepare-release, build, upload-sourcemaps, upload-native-symbols]
     runs-on: ubuntu-latest
     permissions:
       contents: write

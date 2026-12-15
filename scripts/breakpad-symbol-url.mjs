@@ -7,6 +7,17 @@
 // "electron.exe.sym"), matching the breakpad_symbols/ tree in Electron's
 // published symbol zips and what dump_syms writes.
 
+// Dyad's own symbol store, for native modules whose symbols Electron does not
+// publish: node-pty's Windows modules, which release CI converts and uploads
+// (scripts/generate-native-symbols.mjs). Laid out like any Breakpad symbol
+// server. DYAD_SYMBOL_URL overrides it, for example to test a local store.
+export const DYAD_SYMBOL_URL =
+  "https://storage.googleapis.com/dyad-native-symbols";
+
+export function dyadSymbolUrl(env = process.env) {
+  return env.DYAD_SYMBOL_URL || DYAD_SYMBOL_URL;
+}
+
 export function breakpadSymFileName(debugFile) {
   const base = debugFile.toLowerCase().endsWith(".pdb")
     ? debugFile.slice(0, -".pdb".length)

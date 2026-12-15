@@ -44,8 +44,10 @@
 // binary's full location.
 //
 // Frames in Electron's own binaries resolve to full names via
-// symbols.electronjs.org. Frames in system libraries (libc, OS frameworks)
-// stay as module+offset; Electron's server has no symbols for those.
+// symbols.electronjs.org, and frames in node-pty's Windows modules via
+// Dyad's own symbol store (DYAD_SYMBOL_URL in breakpad-symbol-url.mjs), for
+// releases that uploaded them. Frames in system libraries (libc, OS
+// frameworks) stay as module+offset; neither server has symbols for those.
 //
 // Installed builds rename the Electron binary to "dyad", while the symbol
 // server hosts it under its original name. The script handles this by
@@ -58,6 +60,7 @@ import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { dyadSymbolUrl } from "./breakpad-symbol-url.mjs";
 
 const SYMBOL_URL = "https://symbols.electronjs.org";
 
@@ -266,6 +269,8 @@ for (const dump of dumps) {
     [
       "--symbols-url",
       SYMBOL_URL,
+      "--symbols-url",
+      dyadSymbolUrl(),
       "--symbols-cache",
       cacheDir,
       "--symbols-path",

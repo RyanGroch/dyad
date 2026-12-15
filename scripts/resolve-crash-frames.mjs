@@ -33,7 +33,9 @@
 //
 // Symbol files come from symbols.electronjs.org and can be hundreds of
 // megabytes, so they are cached in the platform's user cache directory
-// and reused across runs.
+// and reused across runs. Modules other than Electron's are also looked up
+// in Dyad's own symbol store (DYAD_SYMBOL_URL in breakpad-symbol-url.mjs),
+// which holds node-pty's Windows modules from releases that uploaded them.
 //
 // Installed builds rename Electron's binaries to "dyad", while the
 // symbol server hosts them under their original names. When a lookup
@@ -47,9 +49,10 @@ import path from "node:path";
 import readline from "node:readline";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { breakpadSymbolUrl } from "./breakpad-symbol-url.mjs";
+import { breakpadSymbolUrl, dyadSymbolUrl } from "./breakpad-symbol-url.mjs";
 
 const SYMBOL_URL = "https://symbols.electronjs.org";
+const DYAD_SYMBOL_URL = dyadSymbolUrl();
 
 const USAGE = `Resolve crash telemetry frames to function names.
 
@@ -256,12 +259,27 @@ async function ensureSymbols(debugFile, debugId) {
   if (fs.existsSync(cached)) {
     return cached;
   }
-  const candidates = [debugFile];
+  const urls = [breakpadSymbolUrl(SYMBOL_URL, debugFile, debugId)];
   if (/dyad/i.test(debugFile)) {
-    candidates.push(
-      debugFile.replace(/dyad/gi, "electron"),
-      debugFile.replace(/dyad/gi, "Electron"),
+    urls.push(
+      breakpadSymbolUrl(
+        SYMBOL_URL,
+        debugFile.replace(/dyad/gi, "electron"),
+        debugId,
+      ),
+      breakpadSymbolUrl(
+        SYMBOL_URL,
+        debugFile.replace(/dyad/gi, "Electron"),
+        debugId,
+      ),
     );
+  }
+  // Dyad's store only holds modules Electron does not publish, such as
+  // node-pty's. Older releases uploaded nothing there, so a miss is normal.
+  const servers = [SYMBOL_URL];
+  if (!isElectronDebugFile(debugFile)) {
+    urls.push(breakpadSymbolUrl(DYAD_SYMBOL_URL, debugFile, debugId));
+    servers.push(DYAD_SYMBOL_URL);
   }
   // Resolution is best effort: on any failure, warn and move on, and the
   // module's frames stay unresolved.
@@ -271,8 +289,7 @@ async function ensureSymbols(debugFile, debugId) {
   // Set when a lookup fails for a reason other than 404.
   let failure = null;
   try {
-    for (const name of candidates) {
-      const url = breakpadSymbolUrl(SYMBOL_URL, name, debugId);
+    for (const url of urls) {
       // Generous bound: symbol files are large and slow links are fine,
       // but a stalled connection must not hang the script forever.
       const response = await fetch(url, {
@@ -300,7 +317,7 @@ async function ensureSymbols(debugFile, debugId) {
     console.error(
       failure
         ? `Symbol fetch for "${debugFile}" ${debugId} failed (${failure}); its frames will stay unresolved.`
-        : `No symbols on ${SYMBOL_URL} for "${debugFile}" ${debugId}; its frames will stay unresolved.`,
+        : `No symbols on ${servers.join(" or ")} for "${debugFile}" ${debugId}; its frames will stay unresolved.`,
     );
   } catch (error) {
     fs.rmSync(partial, { force: true });

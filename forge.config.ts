@@ -188,7 +188,11 @@ const config: ForgeConfig = {
     windowsSign: isWindowsSigningEnabled ? windowsSign : undefined,
     afterCopy: [
       (buildPath, _electronVersion, platform, arch, callback) => {
-        removeUnusedAppPackageFiles(buildPath, platform, arch).then(
+        removeUnusedAppPackageFiles(buildPath, platform, arch, {
+          // Release CI sets this to keep node-pty's Windows PDBs for the
+          // crash symbol upload (upload-native-symbols in release.yml).
+          nativeDebugFilesDir: process.env.DYAD_NATIVE_DEBUG_FILES_DIR,
+        }).then(
           () => callback(),
           (error) => callback(error as Error),
         );
